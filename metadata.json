@@ -1,5 +1,8 @@
 {
   "description": "P2P currency conversion and arbitrage calculator with AI-powered rate estimation.",
   "requestFramePermissions": [],
-  "name": "P2P Calculator v.1"
+  "name": "P2P Calculator v.1",
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

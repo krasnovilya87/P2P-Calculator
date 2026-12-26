@@ -1,10 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ChevronDown, ArrowLeftRight, Settings, X, Info } from 'lucide-react';
-import { GoogleGenAI, Type } from "@google/genai";
-
-// Initialize Gemini API
-const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
 
 const POPULAR_CURRENCIES = [
   { code: 'RUB', flag: '🇷🇺' },
