@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ChevronDown, ArrowLeftRight, Settings, X, Info } from 'lucide-react';
 import './index.css';
@@ -18,6 +18,20 @@ const POPULAR_CURRENCIES = [
   { code: 'BYN', flag: '🇧🇾' },
 ];
 
+// Cloudflare Worker, source in worker/bybit-rates.js
+const BYBIT_RATES_URL = 'https://p2p-rates.krasnovilya87.workers.dev/';
+const BYBIT_REFRESH_MS = 60_000;
+
+type BybitQuote = { price: number; ads: number; bankTransfer: boolean };
+type BybitRates = { buy: BybitQuote | null; sell: BybitQuote | null; ts: number };
+
+const formatTime = (ts: number) => {
+  const date = new Date(ts);
+  return date.toDateString() === new Date().toDateString()
+    ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : date.toLocaleDateString([], { day: '2-digit', month: '2-digit' });
+};
+
 const loadSaved = <T,>(key: string): T => {
   try {
     return JSON.parse(localStorage.getItem(key) || '{}');
@@ -32,7 +46,7 @@ const App = () => {
   const [targetCurr, setTargetCurr] = useState('THB');
   
   // Calculation Mode
-  const [calcMode, setCalcMode] = useState<'approx' | 'exact'>('approx');
+  const [calcMode, setCalcMode] = useState<'bybit' | 'exact'>('bybit');
   const [showSettings, setShowSettings] = useState(false);
 
   // Per-Currency Spreads (Buy % and Sell %)
@@ -55,6 +69,12 @@ const App = () => {
   
   // Official CB/Market Rates
   const [apiRates, setApiRates] = useState<Record<string, number>>(() => loadSaved<Record<string, number>>('apiRates'));
+
+  // Bybit P2P prices of 1 USDT, per currency
+  const [bybitRates, setBybitRates] = useState<Record<string, BybitRates>>(() => loadSaved<Record<string, BybitRates>>('bybitRates'));
+
+  // The amount typed last stays put when the rates refresh
+  const lastEdited = useRef<'buy' | 'sale' | 'usdt'>('usdt');
 
   // Calculator Values
   const [amountSale, setAmountSale] = useState<string>('3 420'); // Target Currency (Result)
@@ -92,6 +112,9 @@ const App = () => {
     }
   };
 
+  // Rates below 10 keep three decimals, like on Bybit
+  const fmtRate = (num: number) => formatInputString(num.toFixed(num < 10 ? 3 : 2));
+
   // Format number to string
   const fmt = (num: number) => {
     if (!num && num !== 0) return '';
@@ -128,46 +151,73 @@ const App = () => {
       .catch(e => console.error("Failed to fetch official rates", e));
   }, []);
 
-  // Auto-calculate rates in 'approx' mode
-  const recalculateApproxRates = useCallback(() => {
-    if (calcMode !== 'approx') return;
-    
-    const cbBuy = apiRates[sourceCurr];
-    const cbSell = apiRates[targetCurr];
-    
-    if (cbBuy && cbSell) {
-      // Get specific spreads for selected currencies
-      const bSpread = parseFloat(spreads[sourceCurr]?.buy || '0');
-      const sSpread = parseFloat(spreads[targetCurr]?.sell || '0');
-
-      // Formula: CB_Rate * (1 + Spread/100)
-      const newBuyRate = cbBuy * (1 + bSpread / 100);
-      const newSellRate = cbSell * (1 + sSpread / 100);
-
-      const formattedBuy = fmt(newBuyRate);
-      const formattedSell = fmt(newSellRate);
-
-      setBuyRate(formattedBuy);
-      setSellRate(formattedSell);
-
-      // Recalculate amounts based on current USDT anchor
-      const usdt = p(amountUsdt);
-      if (usdt > 0) {
-        setAmountBuy(fmt(usdt * newBuyRate));
-        setAmountSale(fmt(usdt * newSellRate));
-      }
-    }
-  }, [calcMode, apiRates, sourceCurr, targetCurr, spreads, amountUsdt]);
-
-  // Trigger recalculation when dependencies change
+  // Fetch Bybit P2P prices for the selected currencies
   useEffect(() => {
-    recalculateApproxRates();
-  }, [calcMode, apiRates, sourceCurr, targetCurr, spreads]);
+    if (calcMode !== 'bybit') return;
+    const refresh = () => {
+      if (document.hidden) return;
+      new Set([sourceCurr, targetCurr]).forEach(code => {
+        fetch(`${BYBIT_RATES_URL}?currency=${code}`)
+          .then(res => res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`)))
+          .then((data: BybitRates) => setBybitRates(prev => ({ ...prev, [code]: data })))
+          .catch(e => console.error(`Failed to fetch Bybit P2P rates for ${code}`, e));
+      });
+    };
+    refresh();
+    const interval = setInterval(refresh, BYBIT_REFRESH_MS);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [calcMode, sourceCurr, targetCurr]);
 
+  useEffect(() => {
+    localStorage.setItem('bybitRates', JSON.stringify(bybitRates));
+  }, [bybitRates]);
+
+  // Bybit P2P price, or the CB rate plus the spread from settings if Bybit has no ads
+  const getAutoRate = (code: string, side: 'buy' | 'sell') => {
+    const rates = bybitRates[code];
+    const quote = rates?.[side];
+    if (quote) return { rate: quote.price, source: `Bybit ${formatTime(rates.ts)}` };
+    const cb = apiRates[code];
+    if (!cb) return null;
+    const spread = parseFloat(spreads[code]?.[side] || '0') || 0;
+    return { rate: cb * (1 + spread / 100), source: 'CB + %' };
+  };
+
+  const autoBuy = getAutoRate(sourceCurr, 'buy');
+  const autoSell = getAutoRate(targetCurr, 'sell');
+  const autoBuyRate = autoBuy?.rate;
+  const autoSellRate = autoSell?.rate;
+
+  // A new pair is recalculated from the USDT amount
+  useEffect(() => {
+    lastEdited.current = 'usdt';
+  }, [sourceCurr, targetCurr]);
+
+  // Apply the automatic rates
+  useEffect(() => {
+    if (calcMode !== 'bybit' || !autoBuyRate || !autoSellRate) return;
+    setBuyRate(fmtRate(autoBuyRate));
+    setSellRate(fmtRate(autoSellRate));
+
+    const anchor = lastEdited.current;
+    const usdt = anchor === 'buy' ? p(amountBuy) / autoBuyRate
+      : anchor === 'sale' ? p(amountSale) / autoSellRate
+      : p(amountUsdt);
+    if (usdt > 0) {
+      if (anchor !== 'usdt') setAmountUsdt(fmt(usdt));
+      if (anchor !== 'buy') setAmountBuy(fmt(usdt * autoBuyRate));
+      if (anchor !== 'sale') setAmountSale(fmt(usdt * autoSellRate));
+    }
+  }, [calcMode, sourceCurr, targetCurr, autoBuyRate, autoSellRate]);
 
   // --- HANDLERS ---
 
   const handleSaleChange = (val: string) => {
+    lastEdited.current = 'sale';
     const formatted = formatInputString(val);
     setAmountSale(formatted);
     const sRate = p(sellRate);
@@ -181,6 +231,7 @@ const App = () => {
   };
 
   const handleBuyChange = (val: string) => {
+    lastEdited.current = 'buy';
     const formatted = formatInputString(val);
     setAmountBuy(formatted);
     const sRate = p(sellRate);
@@ -194,6 +245,7 @@ const App = () => {
   };
 
   const handleUsdtChange = (val: string) => {
+    lastEdited.current = 'usdt';
     const formatted = formatInputString(val);
     setAmountUsdt(formatted);
     const sRate = p(sellRate);
@@ -206,7 +258,7 @@ const App = () => {
   };
 
   const updateRates = (newBuyRate: string, newSellRate: string) => {
-    if (calcMode === 'approx') return; // Should be blocked by UI, but safety check
+    if (calcMode === 'bybit') return; // Should be blocked by UI, but safety check
 
     const formattedBuy = formatInputString(newBuyRate);
     const formattedSell = formatInputString(newSellRate);
@@ -336,10 +388,10 @@ const App = () => {
       <div className="px-4 pb-4">
         <div className="bg-[#E5E7EB] p-1 rounded-xl flex text-[14px] font-medium relative">
           <button 
-            onClick={() => setCalcMode('approx')}
-            className={`flex-1 py-1.5 rounded-lg transition-all duration-200 ${calcMode === 'approx' ? 'bg-white shadow-sm text-black' : 'text-[#999999]'}`}
+            onClick={() => setCalcMode('bybit')}
+            className={`flex-1 py-1.5 rounded-lg transition-all duration-200 ${calcMode === 'bybit' ? 'bg-white shadow-sm text-black' : 'text-[#999999]'}`}
           >
-            Approximate
+            Bybit P2P
           </button>
           <button 
             onClick={() => setCalcMode('exact')}
@@ -357,18 +409,18 @@ const App = () => {
         <div className="bg-white rounded-[24px] shadow-sm p-4 pt-5 relative overflow-hidden transition-all duration-300">
           <div className="grid grid-cols-2 gap-3">
             {/* Buy Rate */}
-             <div className={`bg-[#F2F3F5] rounded-xl px-3 py-3 flex flex-col justify-center relative transition-all ${calcMode === 'approx' ? 'opacity-90' : 'ring-2 ring-[#2866E0] bg-white'}`}>
+             <div className={`bg-[#F2F3F5] rounded-xl px-3 py-3 flex flex-col justify-center relative transition-all ${calcMode === 'bybit' ? 'opacity-90' : 'ring-2 ring-[#2866E0] bg-white'}`}>
                 <span className="text-[11px] text-[#999999] mb-0.5 flex items-center gap-1">
                   Buy USDT 
-                  {calcMode === 'approx' && <span className="text-[9px] bg-gray-200 px-1 rounded text-gray-500">Auto</span>}
+                  {calcMode === 'bybit' && autoBuy && <span className="text-[9px] bg-gray-200 px-1 rounded text-gray-500">{autoBuy.source}</span>}
                 </span>
                 <input 
                    type="text" 
                    inputMode="decimal"
                    value={buyRate}
-                   readOnly={calcMode === 'approx'}
+                   readOnly={calcMode === 'bybit'}
                    onChange={(e) => updateRates(e.target.value, sellRate)}
-                   className={`bg-transparent text-[22px] font-semibold text-black outline-none w-full placeholder-gray-300 ${calcMode === 'approx' ? 'cursor-default' : ''}`}
+                   className={`bg-transparent text-[22px] font-semibold text-black outline-none w-full placeholder-gray-300 ${calcMode === 'bybit' ? 'cursor-default' : ''}`}
                    placeholder="0.00"
                 />
                 
@@ -391,18 +443,18 @@ const App = () => {
              </div>
 
             {/* Sell Rate */}
-             <div className={`bg-[#F2F3F5] rounded-xl px-3 py-3 flex flex-col justify-center relative transition-all ${calcMode === 'approx' ? 'opacity-90' : 'ring-2 ring-[#2866E0] bg-white'}`}>
+             <div className={`bg-[#F2F3F5] rounded-xl px-3 py-3 flex flex-col justify-center relative transition-all ${calcMode === 'bybit' ? 'opacity-90' : 'ring-2 ring-[#2866E0] bg-white'}`}>
                  <span className="text-[11px] text-[#999999] mb-0.5 flex items-center gap-1">
                     Sell USDT
-                    {calcMode === 'approx' && <span className="text-[9px] bg-gray-200 px-1 rounded text-gray-500">Auto</span>}
+                    {calcMode === 'bybit' && autoSell && <span className="text-[9px] bg-gray-200 px-1 rounded text-gray-500">{autoSell.source}</span>}
                  </span>
                  <input 
                     type="text" 
                     inputMode="decimal"
                     value={sellRate}
-                    readOnly={calcMode === 'approx'}
+                    readOnly={calcMode === 'bybit'}
                     onChange={(e) => updateRates(buyRate, e.target.value)}
-                    className={`bg-transparent text-[22px] font-semibold text-black outline-none w-full placeholder-gray-300 ${calcMode === 'approx' ? 'cursor-default' : ''}`}
+                    className={`bg-transparent text-[22px] font-semibold text-black outline-none w-full placeholder-gray-300 ${calcMode === 'bybit' ? 'cursor-default' : ''}`}
                     placeholder="0.00"
                  />
                  
@@ -537,7 +589,7 @@ const App = () => {
 
               <div className="bg-[#F9FAFB] p-3 rounded-lg flex gap-3 text-sm text-gray-500 mb-4 flex-none">
                   <Info size={20} className="flex-shrink-0" />
-                  <p className="text-xs">Adjust the percentage (%) added to the CB rate for each currency.</p>
+                  <p className="text-xs">Added to the CB rate when Bybit P2P has no ads for the currency.</p>
                </div>
 
               {/* Table Header */}
@@ -582,7 +634,7 @@ const App = () => {
               </div>
 
               <button 
-                 onClick={() => { setShowSettings(false); recalculateApproxRates(); }}
+                 onClick={() => { setShowSettings(false); }}
                  className="w-full mt-4 bg-[#2866E0] text-white font-semibold py-3.5 rounded-xl active:scale-[0.98] transition-transform flex-none shadow-lg shadow-blue-500/20"
               >
                  Save & Close

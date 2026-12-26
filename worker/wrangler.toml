@@ -1,0 +1,10 @@
+name = "p2p-rates"
+main = "bybit-rates.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Bybit blocks some countries, so always run in Frankfurt.
+[placement]
+region = "aws:eu-central-1"
+
+# Secrets (optional, add RUB and BYN): BYBIT_API_KEY, BYBIT_API_SECRET
