@@ -17,6 +17,14 @@ const POPULAR_CURRENCIES = [
   { code: 'BYN', flag: '🇧🇾' },
 ];
 
+const loadSaved = <T,>(key: string): T => {
+  try {
+    return JSON.parse(localStorage.getItem(key) || '{}');
+  } catch {
+    return {} as T;
+  }
+};
+
 const App = () => {
   // --- STATE ---
   const [sourceCurr, setSourceCurr] = useState('RUB');
@@ -33,15 +41,19 @@ const App = () => {
       // Default: Buy +2.5%, Sell 0.0%
       initial[c.code] = { buy: '2.5', sell: '0.0' };
     });
-    return initial;
+    return { ...initial, ...loadSaved<typeof initial>('spreads') };
   });
+
+  useEffect(() => {
+    localStorage.setItem('spreads', JSON.stringify(spreads));
+  }, [spreads]);
 
   // Rates (Strings to handle empty inputs gracefully)
   const [buyRate, setBuyRate] = useState<string>('96.50'); // Cost of 1 USDT in Source
   const [sellRate, setSellRate] = useState<string>('34.20'); // Value of 1 USDT in Target
   
   // Official CB/Market Rates
-  const [apiRates, setApiRates] = useState<Record<string, number>>({});
+  const [apiRates, setApiRates] = useState<Record<string, number>>(() => loadSaved<Record<string, number>>('apiRates'));
 
   // Calculator Values
   const [amountSale, setAmountSale] = useState<string>('3 420'); // Target Currency (Result)
@@ -109,6 +121,7 @@ const App = () => {
       .then(data => {
         if (data && data.rates) {
           setApiRates(data.rates);
+          localStorage.setItem('apiRates', JSON.stringify(data.rates));
         }
       })
       .catch(e => console.error("Failed to fetch official rates", e));

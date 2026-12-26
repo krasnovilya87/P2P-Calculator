@@ -1,5 +1,5 @@
 // Network first, cache as the offline fallback. The exchange rate API is
-// cross-origin and is not cached, so live rates need a connection.
+// cross-origin and is left alone: the app keeps the last rates in localStorage.
 const CACHE = 'p2p-calculator-v1';
 
 self.addEventListener('install', () => self.skipWaiting());
