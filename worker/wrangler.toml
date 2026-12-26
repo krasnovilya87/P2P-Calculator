@@ -7,4 +7,4 @@ workers_dev = true
 [placement]
 region = "aws:eu-central-1"
 
-# Secrets (optional, add RUB and BYN): BYBIT_API_KEY, BYBIT_API_SECRET
+# Secrets, needed for RUB and BYN: BYBIT_API_KEY, BYBIT_API_SECRET

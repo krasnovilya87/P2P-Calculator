@@ -1,11 +1,13 @@
 // Cloudflare Worker "p2p-rates": GET /?currency=RUB -> Bybit P2P prices of 1 USDT.
 //
-// Browsers cannot call Bybit directly (no CORS). With the secrets BYBIT_API_KEY and
-// BYBIT_API_SECRET it uses the official read-only ad list, which includes RUB and BYN;
-// without them it falls back to the public list, which does not.
+// Browsers cannot call Bybit directly (no CORS). Most currencies come from the public ad
+// list. It hides RUB and BYN, so those use the official API with a read-only key from the
+// secrets BYBIT_API_KEY and BYBIT_API_SECRET.
 
 const ALLOWED_ORIGINS = ['https://krasnovilya87.github.io', 'http://localhost:3000'];
 const CURRENCIES = ['RUB', 'USD', 'BRL', 'EUR', 'THB', 'UAH', 'KZT', 'TRY', 'IDR', 'UZS', 'GEL', 'BYN'];
+
+const KEY_ONLY_CURRENCIES = ['RUB', 'BYN'];
 
 const AMOUNT_USDT = 1000;
 const BANK_TRANSFER = '14';
@@ -16,11 +18,13 @@ const TOP_ADS = 5;
 const PAGE_SIZE = 300;
 const MAX_PAGES = 6; // the real RUB prices start on page 5
 const CACHE_MS = 60_000;
+const MAX_ATTEMPTS = 5;
 
 const SELL_ADS = '1'; // advertisers sell USDT: the price I buy at
 const BUY_ADS = '0'; // advertisers buy USDT: the price I sell at
 
 const cache = new Map(); // currency -> { at, promise }
+const lastGood = new Map(); // currency -> rates, served with their own time when Bybit fails
 
 export const median = (values) => {
   const sorted = [...values].sort((a, b) => a - b);
@@ -40,7 +44,7 @@ const fetchPage = async (env, currency, side, page) => {
   const body = JSON.stringify({
     tokenId: 'USDT', currencyId: currency, side, page: String(page), size: String(PAGE_SIZE),
   });
-  const signed = env.BYBIT_API_KEY && env.BYBIT_API_SECRET;
+  const signed = KEY_ONLY_CURRENCIES.includes(currency) && env.BYBIT_API_KEY && env.BYBIT_API_SECRET;
   const url = signed
     ? 'https://api.bybit.com/v5/p2p/item/online'
     : 'https://api2.bybit.com/fiat/otc/item/online';
@@ -60,10 +64,12 @@ const fetchPage = async (env, currency, side, page) => {
     const data = await response.json().catch(() => ({}));
     const code = data.ret_code ?? data.retCode;
     if (response.ok && code === 0) return data.result?.items ?? [];
-    if (attempt === 3) {
+    if (attempt === MAX_ATTEMPTS) {
       throw new Error(`Bybit HTTP ${response.status}, code ${code}: ${data.ret_msg ?? data.retMsg ?? ''}`);
     }
-    await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+    // 10006 is the rate limit. A 403 depends on the outgoing IP, so it is retried right away.
+    const delay = code === 10006 ? 1000 * attempt : 200;
+    await new Promise((resolve) => setTimeout(resolve, delay));
   }
 };
 
@@ -91,14 +97,14 @@ const quote = (prices, bankTransfer) => prices.length
 export const buyQuote = (ads) => {
   const { prices, bankTransfer } = selectAds(ads);
   prices.sort((a, b) => a - b);
-  // Bait ads far below the market (USD at 0.80) never complete.
-  const floor = prices.length ? median(prices.slice(0, 20)) * 0.92 : 0;
+  // Bait ads below the market (USD at 0.80) never complete.
+  const floor = prices.length ? median(prices.slice(0, 20)) * 0.96 : 0;
   return quote(prices.filter((price) => price >= floor), bankTransfer);
 };
 
 // Nobody really pays more for USDT than it costs on the same market, so such ads are bait.
 export const sellQuote = (ads, buyPrice) => {
-  const ceiling = buyPrice ? buyPrice * 1.005 : Infinity;
+  const ceiling = buyPrice ?? Infinity;
   const { prices, bankTransfer } = selectAds(ads.filter((ad) => Number(ad.price) <= ceiling));
   return quote(prices.sort((a, b) => b - a), bankTransfer);
 };
@@ -123,7 +129,7 @@ const getRates = (env, currency) => {
   if (cached && Date.now() - cached.at < CACHE_MS) return cached.promise;
   const promise = loadRates(env, currency);
   cache.set(currency, { at: Date.now(), promise });
-  promise.catch(() => cache.delete(currency));
+  promise.then((rates) => lastGood.set(currency, rates), () => cache.delete(currency));
   return promise;
 };
 
@@ -145,6 +151,7 @@ export default {
       return Response.json(await getRates(env, currency), { headers });
     } catch (error) {
       console.error(currency, error.message);
+      if (lastGood.has(currency)) return Response.json(lastGood.get(currency), { headers });
       return Response.json({ error: 'Bybit is unavailable' }, { status: 502, headers });
     }
   },
