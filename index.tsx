@@ -6,6 +6,7 @@ import './index.css';
 const POPULAR_CURRENCIES = [
   { code: 'RUB', flag: '🇷🇺' },
   { code: 'USD', flag: '🇺🇸' },
+  { code: 'BRL', flag: '🇧🇷' },
   { code: 'EUR', flag: '🇪🇺' },
   { code: 'THB', flag: '🇹🇭' },
   { code: 'UAH', flag: '🇺🇦' },
