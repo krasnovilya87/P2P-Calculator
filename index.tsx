@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ChevronDown, ArrowLeftRight, Settings, X, Info } from 'lucide-react';
+import './index.css';
 
 const POPULAR_CURRENCIES = [
   { code: 'RUB', flag: '🇷🇺' },
@@ -582,3 +583,14 @@ const App = () => {
 
 const root = createRoot(document.getElementById('root')!);
 root.render(<App />);
+
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  window.addEventListener('load', async () => {
+    await navigator.serviceWorker.register('./sw.js');
+    const { active } = await navigator.serviceWorker.ready;
+    const urls = performance.getEntriesByType('resource')
+      .map((entry) => entry.name)
+      .filter((url) => url.startsWith(location.origin) && !url.endsWith('/sw.js'));
+    active?.postMessage({ type: 'CACHE_URLS', urls: [location.href, ...urls] });
+  });
+}
